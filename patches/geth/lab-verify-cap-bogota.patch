@@ -1,0 +1,117 @@
+diff --git a/core/state_transition.go b/core/state_transition.go
+index 882a9e6..ca09a20 100644
+--- a/core/state_transition.go
++++ b/core/state_transition.go
+@@ -23,2 +23,3 @@ import (
+ 	"math/big"
++	"os"
+ 
+@@ -491,2 +492,5 @@ type stateTransition struct {
+ 	frameMaxCost *uint256.Int
++
++	// labFrameRevert is the return data of the last failing frame (lab patch, hegota-shielded-pool-lab).
++	labFrameRevert []byte
+ }
+@@ -1288,3 +1292,3 @@ func (st *stateTransition) settleFrameGas(receipts []types.FrameReceipt, floorDa
+ 	if fc.Payer == nil {
+-		return 0, 0, nil, fmt.Errorf("%w: no frame approved gas payment", ErrFrameTxInvalidExecution)
++		return 0, 0, nil, fmt.Errorf("%w: no frame approved gas payment%s", ErrFrameTxInvalidExecution, st.labRevertNote())
+ 	}
+@@ -1626,3 +1630,3 @@ func (st *stateTransition) applyFrames(rules params.Rules) (*common.Address, []t
+ 			if !frameCtx.SenderApproved {
+-				return nil, nil, fmt.Errorf("%w: SENDER frame before execution approval", ErrFrameTxInvalidExecution)
++				return nil, nil, fmt.Errorf("%w: SENDER frame before execution approval%s", ErrFrameTxInvalidExecution, st.labRevertNote())
+ 			}
+@@ -1654,3 +1658,3 @@ func (st *stateTransition) applyFrames(rules params.Rules) (*common.Address, []t
+ 			if st.prefixOnly {
+-				return nil, nil, fmt.Errorf("%w: validation prefix frame failed", ErrFrameTxInvalidExecution)
++				return nil, nil, fmt.Errorf("%w: validation prefix frame failed%s", ErrFrameTxInvalidExecution, st.labRevertNote())
+ 			}
+@@ -1659,3 +1663,3 @@ func (st *stateTransition) applyFrames(rules params.Rules) (*common.Address, []t
+ 			if frame.Mode == types.ModeVerify {
+-				return nil, nil, fmt.Errorf("%w: VERIFY frame failed", ErrFrameTxInvalidExecution)
++				return nil, nil, fmt.Errorf("%w: VERIFY frame failed%s", ErrFrameTxInvalidExecution, st.labRevertNote())
+ 			}
+@@ -1734,3 +1738,3 @@ func (st *stateTransition) applyFrames(rules params.Rules) (*common.Address, []t
+ 	if frameCtx.Payer == nil {
+-		return nil, nil, fmt.Errorf("%w: no frame approved gas payment", ErrFrameTxInvalidExecution)
++		return nil, nil, fmt.Errorf("%w: no frame approved gas payment%s", ErrFrameTxInvalidExecution, st.labRevertNote())
+ 	}
+@@ -1767,2 +1771,3 @@ func (st *stateTransition) applyFrames(rules params.Rules) (*common.Address, []t
+ func (st *stateTransition) executeFrame(frameCtx *vm.FrameContext, frame *types.Frame, caller common.Address, precompiles map[common.Address]struct{}) (types.FrameReceipt, error) {
++	st.labFrameRevert = nil
+ 	var (
+@@ -1846,2 +1851,3 @@ func (st *stateTransition) executeFrame(frameCtx *vm.FrameContext, frame *types.
+ 	var (
++		ret      []byte
+ 		leftover vm.GasBudget
+@@ -1851,5 +1857,8 @@ func (st *stateTransition) executeFrame(frameCtx *vm.FrameContext, frame *types.
+ 		// Only VERIFY's APPROVE may bypass write protection.
+-		_, leftover, vmerr = st.evm.StaticCall(caller, target, frame.Data, budget)
++		ret, leftover, vmerr = st.evm.StaticCall(caller, target, frame.Data, budget)
+ 	} else {
+-		_, leftover, vmerr = st.evm.Call(caller, target, frame.Data, budget, value)
++		ret, leftover, vmerr = st.evm.Call(caller, target, frame.Data, budget, value)
++	}
++	if vmerr != nil {
++		st.labFrameRevert = common.CopyBytes(ret)
+ 	}
+@@ -1899 +1908,11 @@ func (st *stateTransition) runDefaultVerifyFrame(frameCtx *vm.FrameContext, fram
+ // validateAuthorization validates an EIP-7702 authorization against the state.
++
++// labRevertNote appends the return data of the last failing frame to a frame-transaction error when
++// LAB_REVERT_DATA=1 (lab patch, hegota-shielded-pool-lab), so a harness can tell which check refused. It changes no
++// validity rule: the error and its wrapped kind stay the same.
++func (st *stateTransition) labRevertNote() string {
++	if os.Getenv("LAB_REVERT_DATA") != "1" {
++		return ""
++	}
++	return fmt.Sprintf(" [lab revert 0x%x]", st.labFrameRevert)
++}
+diff --git a/core/txpool/framepool/prefix.go b/core/txpool/framepool/prefix.go
+index 1da9f83..ed88877 100644
+--- a/core/txpool/framepool/prefix.go
++++ b/core/txpool/framepool/prefix.go
+@@ -27,2 +27,4 @@ import (
+ 	"github.com/ethereum/go-ethereum/params"
++	"os"
++	"strconv"
+ )
+@@ -31,3 +33,2 @@ import (
+ const (
+-	MaxVerifyGas                            uint64 = 100_000
+ 	MaxVerifyStateGas                       uint64 = 500_000
+@@ -36,2 +37,15 @@ const (
+ 
++// MaxVerifyGas is 100_000 per EIP-8141. Lab patch (hegota-shielded-pool-lab): the LAB_MAX_VERIFY_GAS environment
++// variable overrides it, to model a builder or alternative mempool that admits larger validation prefixes.
++var MaxVerifyGas uint64 = labMaxVerifyGas()
++
++func labMaxVerifyGas() uint64 {
++	if v := os.Getenv("LAB_MAX_VERIFY_GAS"); v != "" {
++		if n, err := strconv.ParseUint(v, 10, 64); err == nil {
++			return n
++		}
++	}
++	return 100_000
++}
++
+ var (
+diff --git a/core/txpool/validation.go b/core/txpool/validation.go
+index f8c4980..bdf50c9 100644
+--- a/core/txpool/validation.go
++++ b/core/txpool/validation.go
+@@ -32,2 +32,3 @@ import (
+ 	"github.com/holiman/uint256"
++	"os"
+ )
+@@ -140,4 +141,7 @@ func ValidateTransaction(tx *types.Transaction, head *types.Header, signer types
+ 	}
+-	// Limit nonce to 2^64-1 per EIP-2681
+-	if tx.Nonce()+1 < tx.Nonce() {
++	// Limit nonce to 2^64-1 per EIP-2681. Lab patch (hegota-shielded-pool-lab): with LAB_KEYED_ADMIT=1 the check
++	// skips frame transactions with nonce keys, whose sequence MAX_NONCE_SEQ = 2^64-1 selects single-use keys
++	// (EIP-8250) and is valid in consensus (types.FrameTx.ValidateStatic).
++	labKeyed := os.Getenv("LAB_KEYED_ADMIT") == "1" && tx.Type() == types.FrameTxType && len(tx.FrameNonceKeys()) > 0
++	if tx.Nonce()+1 < tx.Nonce() && !labKeyed {
+ 		return core.ErrNonceMax
